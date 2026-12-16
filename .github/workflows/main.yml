@@ -36,6 +36,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The repo holds the project as a zip, so unpack it first
+      - name: Unzip project
+        run: |
+          if [ ! -f package.json ]; then
+            unzip -q -o ./*.zip
+          fi
+          test -f package.json
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
