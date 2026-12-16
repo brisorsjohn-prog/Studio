@@ -1,8 +1,8 @@
-name: Android debug APK (native)
+name: Build
 
 on:
   push:
-    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -11,40 +11,56 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d app_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      # Throwaway CI database, matches drizzle.config.json
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_db
+      NEXT_TELEMETRY_DISABLED: "1"
+
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
 
-      - name: Unzip project
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # No lockfile in the project, so "npm ci" can't be used
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+        continue-on-error: true
+
+      - name: Build
+        run: npm run build
+
+      # After the build, so Next's generated types exist
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Create database tables
+        run: npx drizzle-kit push --force
+
+      - name: Smoke test
         run: |
-          test -f pulsedaw-native.zip || { echo "::error::Upload pulsedaw-native.zip to the repository"; exit 1; }
-          unzip -q pulsedaw-native.zip -d "$RUNNER_TEMP/project"
-
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.10.2
-
-      - name: Keep the same signing key between builds
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore
-
-      - name: Test the audio engine
-        working-directory: ${{ runner.temp }}/project
-        run: g++ -std=c++17 -O2 -ffast-math test/test.cpp -o /tmp/engine-test && /tmp/engine-test
-
-      - name: Build APK
-        working-directory: ${{ runner.temp }}/project
-        run: gradle assembleDebug --stacktrace
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pulsedaw-debug-apk
-          path: ${{ runner.temp }}/project/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          npm start &
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/api/health
+          curl --fail --silent --show-error --output /dev/null http://127.0.0.1:3000/api/projects
           
