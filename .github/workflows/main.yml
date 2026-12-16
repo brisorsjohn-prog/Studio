@@ -1,74 +1,81 @@
-name: Build
+name: Build APK
 
 on:
   push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: app_db
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d app_db"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+    timeout-minutes: 30
     env:
-      # Throwaway CI database, matches drizzle.config.json
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_db
       NEXT_TELEMETRY_DISABLED: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      # The repo holds the project as a zip, so unpack it first
       - name: Unzip project
         run: |
-          if [ ! -f package.json ]; then
-            unzip -q -o ./*.zip
-          fi
-          test -f package.json
+          mkdir app
+          unzip -q pulsedaw-offline.zip -d app
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
-      # No lockfile in the project, so "npm ci" can't be used
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
       - name: Install dependencies
+        working-directory: app
         run: npm install --no-audit --no-fund
 
-      - name: Lint
-        run: npm run lint
-        continue-on-error: true
-
-      - name: Build
+      - name: Build web app
+        working-directory: app
         run: npm run build
 
-      # After the build, so Next's generated types exist
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Create database tables
-        run: npx drizzle-kit push --force
-
-      - name: Smoke test
+      - name: Create Android project
+        working-directory: app
         run: |
-          npm start &
-          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/api/health
-          curl --fail --silent --show-error --output /dev/null http://127.0.0.1:3000/api/projects
+          npx cap add android
+          sed -i 's|</manifest>|    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n</manifest>|' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: app/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PulseDAW-debug-apk
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      # Runs after the upload: a red mark here means the app may not load
+      - name: Check that the app opens
+        working-directory: app
+        run: |
+          npm install --no-save --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+          python3 -m http.server 4000 --directory out >/dev/null 2>&1 &
+          sleep 2
+          cat > check.cjs <<'JS'
+          const { chromium } = require("playwright");
+          (async () => {
+            const browser = await chromium.launch();
+            const page = await browser.newPage();
+            page.on("console", (m) => console.log("console:", m.text()));
+            page.on("pageerror", (e) => console.log("page error:", e.message));
+            await page.goto("http://localhost:4000");
+            await page.getByText("Midnight Neon Drive").first().waitFor({ state: "attached", timeout: 90000 });
+            console.log("App loaded its projects");
+            await browser.close();
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          JS
+          node check.cjs
           
