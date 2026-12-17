@@ -427,6 +427,59 @@ jobs:
 
                   @JavascriptInterface
                   public void append(String chunk) throws IOException { temp.write(Base64.decode(chunk, Base64.DEFAULT)); }
-
                   @JavascriptInterface
-                  public void 
+                  public void finish(String name) {
+                      String message;
+                      try {
+                          temp.close();
+                          String safe = name.replaceAll("[^A-Za-z0-9._ -]", "_");
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                              try (OutputStream out = getContentResolver().openOutputStream(uri)) { copy(out); }
+                              message = "Saved to Downloads: " + safe;
+                          } else {
+                              File target = new File(getExternalFilesDir(null), safe);
+                              try (OutputStream out = new FileOutputStream(target)) { copy(out); }
+                              message = "Saved: " + target.getAbsolutePath();
+                          }
+                      } catch (Exception e) {
+                          message = "Save failed: " + e.getMessage();
+                      }
+                      final String text = message;
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, text, Toast.LENGTH_LONG).show());
+                  }
+
+                  private void copy(OutputStream out) throws IOException {
+                      try (InputStream in = new FileInputStream(tempFile())) {
+                          byte[] buffer = new byte[65536];
+                          int n;
+                          while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build APK
+        run: gradle -p apk :app:assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: PulseDAW-apk
+          path: apk/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
