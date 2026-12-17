@@ -9,8 +9,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Unzip source if only the ZIP was uploaded
         run: |
@@ -20,43 +19,415 @@ jobs:
             cp -a "$(dirname "$settings")/." .
           fi
 
-      - name: Fix known source problems
-        run: |
-          # NativeEngine.kt is outside the Kotlin source folder
-          if [ -f native/android/NativeEngine.kt ]; then
-            mv native/android/NativeEngine.kt native/android/src/main/java/com/pulsedaw/studio/
-          fi
-          # CMake points one folder too high for the C++ engine
-          sed -i 's#\.\./\.\./engine#../engine#g' native/android/CMakeLists.txt
-          # Java and Kotlin must target the same JVM version
-          if ! grep -q compileOptions native/android/build.gradle.kts; then
-            printf '\nandroid {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n}\n' >> native/android/build.gradle.kts
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Write offline web layer
+        run: |
+          mkdir -p offline
+          cat > package.json <<'EOF'
+          {
+            "private": true,
+            "type": "module",
+            "dependencies": {
+              "@electric-sql/pglite": "~0.3.0",
+              "clsx": "^2.1.1",
+              "drizzle-orm": "0.45.2",
+              "lucide-react": "^1.93.0",
+              "react": "19.2.6",
+              "react-dom": "19.2.6",
+              "tailwind-merge": "^3.7.3",
+              "zod": "^4.6.7",
+              "zustand": "^5.1.0"
+            },
+            "devDependencies": {
+              "@tailwindcss/cli": "4.1.17",
+              "tailwindcss": "4.1.17",
+              "drizzle-kit": "0.31.10",
+              "esbuild": "^0.25.0"
+            }
+          }
+          EOF
+          rm -f package-lock.json drizzle.config.json
+
+          cat > offline/db.ts <<'EOF'
+          import { PGlite } from "@electric-sql/pglite";
+          import { drizzle } from "drizzle-orm/pglite";
+          import schema from "./schema.sql";
+
+          const client = new PGlite("idb://pulsedaw");
+          export const db = drizzle(client);
+          export const ready = (async () => {
+            const r = await client.query<{ t: string | null }>("select to_regclass('public.projects')::text as t");
+            if (!r.rows[0]?.t) await client.exec("begin;\n" + schema + "\ncommit;");
+          })();
+          EOF
+
+          cat > offline/next-server.ts <<'EOF'
+          export const NextResponse = {
+            json: (body: unknown, init?: ResponseInit) => Response.json(body, init),
+          };
+          EOF
+
+          cat > offline/next-image.tsx <<'EOF'
+          export default function Image({ fill, priority, unoptimized, style, ...props }: any) {
+            const fillStyle = fill ? { position: "absolute" as const, inset: 0, width: "100%", height: "100%" } : {};
+            return (
+              <img {...props} style={{ ...fillStyle, background: "linear-gradient(135deg,#1e293b,#0ea5e9)", ...style }} />
+            );
+          }
+          EOF
+
+          cat > offline/main.tsx <<'EOF'
+          import { createRoot } from "react-dom/client";
+          import { ready } from "./db";
+          import * as projects from "../src/app/api/projects/route";
+          import * as importJson from "../src/app/api/projects/import-json/route";
+          import * as project from "../src/app/api/projects/[id]/route";
+          import * as sync from "../src/app/api/projects/[id]/sync/route";
+          import * as duplicate from "../src/app/api/projects/[id]/duplicate/route";
+          import * as samples from "../src/app/api/samples/route";
+          import * as sample from "../src/app/api/samples/[id]/route";
+          import * as presets from "../src/app/api/presets/route";
+          import * as preset from "../src/app/api/presets/[id]/route";
+          import { StudioShell } from "../src/components/daw/StudioShell";
+
+          const routes: [RegExp, any][] = [
+            [/^\/api\/projects$/, projects],
+            [/^\/api\/projects\/import-json$/, importJson],
+            [/^\/api\/projects\/([^/]+)$/, project],
+            [/^\/api\/projects\/([^/]+)\/sync$/, sync],
+            [/^\/api\/projects\/([^/]+)\/duplicate$/, duplicate],
+            [/^\/api\/samples$/, samples],
+            [/^\/api\/samples\/([^/]+)$/, sample],
+            [/^\/api\/presets$/, presets],
+            [/^\/api\/presets\/([^/]+)$/, preset],
+          ];
+
+          const realFetch = window.fetch.bind(window);
+          let queue: Promise<unknown> = Promise.resolve();
+          window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+            const raw = input instanceof Request ? input.url : String(input);
+            const url = new URL(raw, location.origin);
+            if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) {
+              return realFetch(input, init);
+            }
+            const run = async () => {
+              await ready;
+              const method = (init?.method ?? "GET").toUpperCase();
+              for (const [pattern, mod] of routes) {
+                const match = url.pathname.match(pattern);
+                if (match && mod[method]) {
+                  return mod[method](new Request(url, init), {
+                    params: Promise.resolve({ id: match[1] }),
+                  }) as Promise<Response>;
+                }
+              }
+              return Response.json({ error: "Not available in the Android app" }, { status: 501 });
+            };
+            // one request at a time so first-run seeding cannot race
+            const result = queue.then(run);
+            queue = result.catch(() => {});
+            return result;
+          };
+
+          // Send exported files to Android, which saves them in Downloads
+          async function save(href: string, name: string) {
+            const bridge = (window as any).AndroidSave;
+            const bytes = new Uint8Array(await (await realFetch(href)).arrayBuffer());
+            bridge.begin();
+            for (let i = 0; i < bytes.length; i += 196608) {
+              let bin = "";
+              for (const b of bytes.subarray(i, i + 196608)) bin += String.fromCharCode(b);
+              bridge.append(btoa(bin));
+            }
+            bridge.finish(name);
+          }
+          const isFile = (a: HTMLAnchorElement) => a.download && /^(blob|data):/.test(a.href);
+          const click = HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click = function () {
+            if (isFile(this)) void save(this.href, this.download);
+            else click.call(this);
+          };
+          document.addEventListener("click", (e) => {
+            const a = (e.target as Element).closest?.("a");
+            if (a && isFile(a)) {
+              e.preventDefault();
+              void save(a.href, a.download);
+            }
+          }, true);
+
+          createRoot(document.getElementById("root")!).render(<StudioShell />);
+          EOF
+
+          cat > offline/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en" class="dark">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <link rel="stylesheet" href="/app.css">
+          </head>
+          <body class="bg-[#0a0c10] text-zinc-100 font-sans antialiased overflow-hidden select-none touch-manipulation">
+          <div id="root"></div>
+          <script>
+          function showError(m) {
+            var d = document.createElement("div");
+            d.style.cssText = "position:fixed;bottom:0;left:0;right:0;z-index:9999;background:#7f1d1d;color:#fff;font:12px monospace;padding:8px;max-height:40%;overflow:auto";
+            d.textContent = m;
+            d.onclick = function () { d.remove(); };
+            document.body.appendChild(d);
+          }
+          addEventListener("error", function (e) { showError(e.message); });
+          addEventListener("unhandledrejection", function (e) { showError(String(e.reason)); });
+          </script>
+          <script type="module" src="/main.js"></script>
+          </body>
+          </html>
+          EOF
+
+          cat > offline/build.mjs <<'EOF'
+          import * as esbuild from "esbuild";
+          import { cpSync, mkdirSync, readdirSync } from "node:fs";
+          import path from "node:path";
+
+          const out = "apk/app/src/main/assets";
+          mkdirSync(out, { recursive: true });
+          const alias = {
+            "@/db": "offline/db.ts",
+            "next/server": "offline/next-server.ts",
+            "next/image": "offline/next-image.tsx",
+          };
+          await esbuild.build({
+            entryPoints: ["offline/main.tsx"],
+            outfile: `${out}/main.js`,
+            bundle: true,
+            format: "esm",
+            platform: "browser",
+            jsx: "automatic",
+            minify: true,
+            loader: { ".sql": "text" },
+            define: { "process.env.NODE_ENV": '"production"' },
+            external: ["fs", "fs/promises", "path", "url", "util", "module", "crypto", "zlib", "stream", "os", "ws", "node:*"],
+            plugins: [{
+              name: "alias",
+              setup(b) {
+                b.onResolve({ filter: /^(@\/db|next\/server|next\/image)$/ }, (a) => ({ path: path.resolve(alias[a.path]) }));
+              },
+            }],
+          });
+          const pg = "node_modules/@electric-sql/pglite/dist";
+          for (const f of readdirSync(pg)) {
+            if (f.endsWith(".wasm") || f.endsWith(".data")) cpSync(`${pg}/${f}`, `${out}/${f}`);
+          }
+          cpSync("offline/index.html", `${out}/index.html`);
+          if (readdirSync(".").includes("public")) cpSync("public", out, { recursive: true });
+          EOF
+
+      - name: Build web app
+        run: |
+          npm install --no-audit --no-fund
+          npx drizzle-kit export --dialect=postgresql --schema=./src/db/schema.ts > offline/schema.sql
+          grep -q "CREATE TABLE" offline/schema.sql
+          node offline/build.mjs
+          npx @tailwindcss/cli -i src/app/globals.css -o apk/app/src/main/assets/app.css --minify
+
+      - name: Write Android app
+        run: |
+          mkdir -p apk/app/src/main/java/com/pulsedaw/studio
+          cat > apk/settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PulseDAW"
+          include(":app")
+          EOF
+          cat > apk/app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application") version "8.7.3" }
+          android {
+              namespace = "com.pulsedaw.studio"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.pulsedaw.studio"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0.0-offline"
+              }
+          }
+          EOF
+          cat > apk/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+              <application android:label="PulseDAW" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > apk/app/src/main/java/com/pulsedaw/studio/MainActivity.java <<'EOF'
+          package com.pulsedaw.studio;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              private static final String HOST = "appassets.androidplatform.net";
+              private WebView web;
+              private ValueCallback<Uri[]> fileCallback;
+              private PermissionRequest micRequest;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(new Saver(), "AndroidSave");
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          if (!HOST.equals(r.getUrl().getHost())) return null;
+                          String path = r.getUrl().getPath().substring(1);
+                          if (path.isEmpty()) path = "index.html";
+                          String mime = path.endsWith(".js") ? "text/javascript"
+                              : path.endsWith(".css") ? "text/css"
+                              : path.endsWith(".html") ? "text/html"
+                              : path.endsWith(".wasm") ? "application/wasm"
+                              : path.endsWith(".png") ? "image/png"
+                              : path.endsWith(".svg") ? "image/svg+xml"
+                              : "application/octet-stream";
+                          try {
+                              return new WebResourceResponse(mime, "UTF-8", getAssets().open(path));
+                          } catch (IOException e) {
+                              return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null,
+                                  new ByteArrayInputStream(new byte[0]));
+                          }
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest request) {
+                          runOnUiThread(() -> {
+                              if (!HOST.equals(request.getOrigin().getHost())) { request.deny(); return; }
+                              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                  request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                              } else {
+                                  micRequest = request;
+                                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                              }
+                          });
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback, FileChooserParams p) {
+                          if (fileCallback != null) fileCallback.onReceiveValue(null);
+                          fileCallback = callback;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          startActivityForResult(i, 2);
+                          return true;
+                      }
+                  });
+
+                  web.loadUrl("https://" + HOST + "/");
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+                  if (micRequest == null) return;
+                  if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                      micRequest.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                  } else {
+                      micRequest.deny();
+                  }
+                  micRequest = null;
+              }
+
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  if (code != 2 || fileCallback == null) return;
+                  fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                  fileCallback = null;
+              }
+
+              private class Saver {
+                  private OutputStream temp;
+
+                  private File tempFile() { return new File(getCacheDir(), "export.tmp"); }
+
+                  @JavascriptInterface
+                  public void begin() throws IOException { temp = new FileOutputStream(tempFile()); }
+
+                  @JavascriptInterface
+                  public void append(String chunk) throws IOException { temp.write(Base64.decode(chunk, Base64.DEFAULT)); }
+
+                  @JavascriptInterface
+                  public void finish(String name) throws IOException {
+                      temp.close();
+                      String safe = new File(name).getName();
+                      OutputStream out;
+                      String where;
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                          Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                          out = getContentResolver().openOutputStream(uri);
+                          where = "Downloads";
+                      } else {
+                          File file = new File(getExternalFilesDir(null), safe);
+                          out = new FileOutputStream(file);
+                          where = file.getParent();
+                      }
+                      try (InputStream in = new FileInputStream(tempFile()); OutputStream o = out) {
+                          byte[] buffer = new byte[65536];
+                          for (int n; (n = in.read(buffer)) > 0; ) o.write(buffer, 0, n);
+                      }
+                      String message = "Saved " + safe + " to " + where;
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK and CMake
-        run: sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Build APK
+        run: gradle -p apk :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
         with:
-          name: PulseDAW-native-debug-apk
-          path: native/android/build/outputs/apk/debug/*.apk
+          name: PulseDAW-full-debug-apk
+          path: apk/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           
