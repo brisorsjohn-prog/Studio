@@ -45,7 +45,8 @@ jobs:
               "@tailwindcss/cli": "4.1.17",
               "tailwindcss": "4.1.17",
               "drizzle-kit": "0.31.10",
-              "esbuild": "^0.25.0"
+              "esbuild": "^0.25.0",
+              "playwright-core": "^1.55.0"
             }
           }
           EOF
@@ -209,10 +210,13 @@ jobs:
             minify: true,
             loader: { ".sql": "text" },
             define: { "process.env.NODE_ENV": '"production"' },
-            external: ["fs", "fs/promises", "path", "url", "util", "module", "crypto", "zlib", "stream", "os", "ws", "node:*"],
             plugins: [{
               name: "alias",
               setup(b) {
+                // Phones have no Node.js modules, so give them empty stand-ins
+                const node = /^(node:.*|fs|fs\/promises|path|url|util|module|crypto|zlib|stream|os|ws|child_process|worker_threads)$/;
+                b.onResolve({ filter: node }, (a) => ({ path: a.path, namespace: "empty" }));
+                b.onLoad({ filter: /.*/, namespace: "empty" }, () => ({ contents: "module.exports = {}", loader: "js" }));
                 b.onResolve({ filter: /^(@\/db|next\/server|next\/image)$/ }, (a) => ({ path: path.resolve(alias[a.path]) }));
               },
             }],
@@ -225,6 +229,40 @@ jobs:
           if (readdirSync(".").includes("public")) cpSync("public", out, { recursive: true });
           EOF
 
+          cat > offline/smoke.mjs <<'EOF'
+          import { chromium } from "playwright-core";
+          import { existsSync } from "node:fs";
+
+          const root = "apk/app/src/main/assets";
+          const types = { js: "text/javascript", css: "text/css", html: "text/html", wasm: "application/wasm" };
+          const browser = await chromium.launch({ channel: "chrome" });
+          const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+          const errors = [];
+          page.on("pageerror", (e) => errors.push(e.stack || e.message));
+          page.on("console", (m) => { if (m.type() === "error") console.log("console:", m.text()); });
+          await page.route("https://appassets.androidplatform.net/**", (route) => {
+            const name = new URL(route.request().url()).pathname.slice(1) || "index.html";
+            const file = `${root}/${name}`;
+            if (!existsSync(file)) return route.fulfill({ status: 404, body: "" });
+            return route.fulfill({ path: file, contentType: types[name.split(".").pop()] ?? "application/octet-stream" });
+          });
+          await page.goto("https://appassets.androidplatform.net/");
+          await page.waitForTimeout(5000);
+          const result = await page.evaluate(async () => {
+            const timeout = new Promise((r) => setTimeout(() => r("timed out"), 60000));
+            const load = fetch("/api/projects").then(async (r) => ({ status: r.status, body: await r.json() }));
+            return Promise.race([load, timeout]).catch((e) => String(e));
+          });
+          const text = await page.locator("#root").innerText();
+          await browser.close();
+          const count = result?.body?.projects?.length ?? 0;
+          if (errors.length || !count || !text.trim()) {
+            console.error("App failed to start", { errors, result: JSON.stringify(result).slice(0, 500), text: text.slice(0, 200) });
+            process.exit(1);
+          }
+          console.log(`App started with ${count} projects`);
+          EOF
+
       - name: Build web app
         run: |
           npm install --no-audit --no-fund
@@ -232,6 +270,9 @@ jobs:
           grep -q "CREATE TABLE" offline/schema.sql
           node offline/build.mjs
           npx @tailwindcss/cli -i src/app/globals.css -o apk/app/src/main/assets/app.css --minify
+
+      - name: Check that the app opens
+        run: node offline/smoke.mjs
 
       - name: Write Android app
         run: |
@@ -388,45 +429,4 @@ jobs:
                   public void append(String chunk) throws IOException { temp.write(Base64.decode(chunk, Base64.DEFAULT)); }
 
                   @JavascriptInterface
-                  public void finish(String name) throws IOException {
-                      temp.close();
-                      String safe = new File(name).getName();
-                      OutputStream out;
-                      String where;
-                      if (Build.VERSION.SDK_INT >= 29) {
-                          ContentValues values = new ContentValues();
-                          values.put(MediaStore.Downloads.DISPLAY_NAME, safe);
-                          Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                          out = getContentResolver().openOutputStream(uri);
-                          where = "Downloads";
-                      } else {
-                          File file = new File(getExternalFilesDir(null), safe);
-                          out = new FileOutputStream(file);
-                          where = file.getParent();
-                      }
-                      try (InputStream in = new FileInputStream(tempFile()); OutputStream o = out) {
-                          byte[] buffer = new byte[65536];
-                          for (int n; (n = in.read(buffer)) > 0; ) o.write(buffer, 0, n);
-                      }
-                      String message = "Saved " + safe + " to " + where;
-                      runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
-                  }
-              }
-          }
-          EOF
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-      - name: Build APK
-        run: gradle -p apk :app:assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PulseDAW-full-debug-apk
-          path: apk/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          
+                  public void 
